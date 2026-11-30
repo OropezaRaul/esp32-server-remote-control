@@ -37,6 +37,8 @@ C:\tmp\esp32-build-*/*.bin
 # OS junk
 .DS_Store
 Thumbs.db
+__pycache__/
+*.pyc
 
 # ESP-IDF helper scripts (transient build artifacts)
 _idf.cmake

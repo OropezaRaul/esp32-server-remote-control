@@ -253,7 +253,9 @@ static void serial_task(void *arg) {
 }
 
 #if CONFIG_ML_ACME_ENABLED
+#include <mbedtls/x509_crt.h>
 #include "ml_cert.h"
+
 
 
 
@@ -261,6 +263,41 @@ static void serial_task(void *arg) {
 static esp_err_t acme_publish_dns(const char *name, const char *value,
                                   uint32_t timeout_ms) {
     return microlink_wrapper_set_dns(name, value, timeout_ms);
+}
+
+static int64_t x509_time_to_unix(const mbedtls_x509_time *t) {
+    static const int mdays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    int64_t days = 0;
+    for (int y = 1970; y < t->year; y++) {
+        bool leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+        days += leap ? 366 : 365;
+    }
+    bool leap_cur = (t->year % 4 == 0 && (t->year % 100 != 0 || t->year % 400 == 0));
+    for (int m = 1; m < t->mon; m++) {
+        days += mdays[m - 1];
+        if (m == 2 && leap_cur) days += 1;
+    }
+    days += (t->day - 1);
+    return days * 86400LL + (int64_t)t->hour * 3600LL +
+           (int64_t)t->min * 60LL + (int64_t)t->sec;
+}
+
+static bool nvs_cert_not_after(int64_t *out_unix) {
+    uint8_t *cert = NULL, *key = NULL;
+    size_t clen = 0, klen = 0;
+    if (ml_cert_load(&cert, &clen, &key, &klen) != ESP_OK) {
+        return false;
+    }
+    mbedtls_x509_crt crt;
+    mbedtls_x509_crt_init(&crt);
+    bool ok = (mbedtls_x509_crt_parse(&crt, cert, clen + 1) == 0);
+    if (ok && out_unix) {
+        *out_unix = x509_time_to_unix(&crt.valid_to);
+    }
+    mbedtls_x509_crt_free(&crt);
+    free(cert);
+    free(key);
+    return ok;
 }
 
 static volatile bool s_acme_force = false;
@@ -275,8 +312,7 @@ static void acme_task(void *arg) {
         }
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
-    const char *fqdn = microlink_wrapper_get_fqdn();
-    ESP_LOGI(TAG, "acme: starting issuer for %s", fqdn);
+    ESP_LOGI(TAG, "acme: starting issuer for %s", microlink_wrapper_get_fqdn());
 
     ml_acme_set_dns_publisher(acme_publish_dns);
     ml_acme_set_directory(CONFIG_ML_ACME_DIRECTORY_URL);
@@ -286,7 +322,14 @@ static void acme_task(void *arg) {
         return;
     }
 
+    uint32_t fail_streak = 0;
     for (;;) {
+        bool forced = s_acme_force;
+        s_acme_force = false;
+        if (forced) {
+            fail_streak = 0;
+        }
+
         bool cert_present = false;
         size_t c_len = 0, k_len = 0;
         ml_cert_info(&cert_present, &c_len, &k_len);
@@ -296,26 +339,52 @@ static void acme_task(void *arg) {
 
         int64_t last = ml_acme_last_issue_unix();
         int64_t now = (int64_t)time(NULL);
-        
-
-
-        bool need = s_acme_force || (!cert_present) ||
-                    (now > 1700000000 && last > 0 && (now - last > 60 * 24 * 3600));
-        ESP_LOGI(TAG, "acme check: force=%d present=%d (clen=%u klen=%u) last=%" PRId64 " now=%" PRId64 " -> need=%d",
-                 s_acme_force, (int)cert_present, (unsigned)c_len, (unsigned)k_len, last, now, (int)need);
-        s_acme_force = false;
-        if (need) {
-            ESP_LOGI(TAG, "acme: issuing cert for %s", fqdn);
-            esp_err_t err = ml_acme_obtain_cert(fqdn);
-            if (err == ESP_OK) {
-                ESP_LOGI(TAG, "acme: cert issued + stored, reloading funnel TLS");
-                web_server_funnel_tls_reload();
+        int64_t not_after = 0;
+        bool need = forced || (!cert_present);
+        if (!need && now > 1700000000) {
+            if (nvs_cert_not_after(&not_after)) {
+                need = (not_after <= now + (int64_t)30 * 24 * 3600);
             } else {
-                ESP_LOGE(TAG, "acme: issuance failed: %s", ml_acme_last_error());
+                
+                need = true;
             }
         }
+
+        ESP_LOGI(TAG, "acme check: force=%d present=%d (clen=%u klen=%u) last=%" PRId64 " now=%" PRId64 " exp=%" PRId64 " -> need=%d",
+                 (int)forced, (int)cert_present, (unsigned)c_len, (unsigned)k_len,
+                 last, now, not_after, (int)need);
+
+        int slices = 720; 
+        if (need) {
+            const char *cur_fqdn = microlink_wrapper_get_fqdn();
+            if (!microlink_wrapper_is_connected() || cur_fqdn == NULL) {
+                ESP_LOGW(TAG, "acme: Tailscale not connected, deferring renewal 30s");
+                slices = 1;
+            } else {
+                ESP_LOGI(TAG, "acme: issuing cert for %s", cur_fqdn);
+                esp_err_t err = ml_acme_obtain_cert(cur_fqdn);
+                if (err == ESP_OK) {
+                    fail_streak = 0;
+                    ESP_LOGI(TAG, "acme: cert issued + stored, reloading funnel TLS");
+                    web_server_funnel_tls_reload();
+                } else {
+                    fail_streak++;
+                    ESP_LOGE(TAG, "acme: issuance failed (streak=%" PRIu32 "): %s",
+                             fail_streak, ml_acme_last_error());
+                    slices = (fail_streak == 1) ? 4 :
+                             (fail_streak == 2) ? 10 :
+                             (fail_streak == 3) ? 30 : 120;
+                }
+            }
+        } else if (now <= 1700000000) {
+            
+            slices = 1;
+        } else {
+            fail_streak = 0;
+        }
+
         
-        for (int i = 0; i < 2880 && !s_acme_force; i++) {
+        for (int i = 0; i < slices && !s_acme_force; i++) {
             vTaskDelay(pdMS_TO_TICKS(30000));
         }
     }

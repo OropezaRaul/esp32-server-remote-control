@@ -14,6 +14,7 @@ idf_component_register(
         "wol.c"
         "wake.c"
         "wake_logic.c"
+        "wake_gate_logic.c"
         "ready_probe.c"
         "ready_logic.c"
         "server_client.c"

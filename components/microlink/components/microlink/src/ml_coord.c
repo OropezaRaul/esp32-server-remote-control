@@ -2414,43 +2414,112 @@ static int do_set_dns(microlink_t *ml, ml_noise_state_t *noise,
 
     
 
-    struct timeval short_tv = { .tv_sec = 3, .tv_usec = 0 };
+
+    struct timeval short_tv = { .tv_sec = 2, .tv_usec = 0 };
     ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO, &short_tv, sizeof(short_tv));
 
     int found = 0;
+    int stream_err = 0;
+    int got_status = 0;
     char detail[96] = {0};
-    for (int i = 0; i < 8 && !found; i++) {
-        uint8_t *frame_buf = ml_psram_malloc(4096);
+    uint64_t start_ms = ml_get_time_ms();
+    uint64_t last_ping_ms = start_ms;
+
+    while (!found && !stream_err && (ml_get_time_ms() - start_ms) < 45000) {
+        uint64_t now_ms = ml_get_time_ms();
+        if (now_ms - last_ping_ms >= 5000) {
+            uint8_t ping_frame[17] = {0x00, 0x00, 0x08, 0x06, 0x00, 0, 0, 0, 0};
+            for (int b = 0; b < 8; b++) {
+                ping_frame[9 + b] = (now_ms >> (56 - b * 8)) & 0xFF;
+            }
+            noise_send(ml, noise, ping_frame, sizeof(ping_frame));
+            last_ping_ms = now_ms;
+        }
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(ml->coord_sock, &rfds);
+        struct timeval sel_tv = { .tv_sec = 2, .tv_usec = 0 };
+        int sel = ml_select_fds(ml->coord_sock + 1, &rfds, NULL, NULL, &sel_tv);
+        if (sel <= 0) continue;
+
+        uint8_t *frame_buf = ml_psram_malloc(65536);
         if (!frame_buf) break;
-        int flen = noise_recv(ml, noise, frame_buf, 4096);
-        if (flen <= 0) { free(frame_buf); continue; }
-
-        
-
-
+        int flen = noise_recv(ml, noise, frame_buf, 65536);
+        if (flen < 0) {
+            int saved_errno = errno;
+            free(frame_buf);
+            if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) continue;
+            snprintf(detail, sizeof(detail), "noise_recv_err(%d)", saved_errno);
+            stream_err = 1;
+            break;
+        }
+        if (flen == 0) { free(frame_buf); continue; }
 
         size_t off = 0;
         while (off + 9 <= (size_t)flen) {
             uint8_t ftype = frame_buf[off + 3];
             uint8_t fflags = frame_buf[off + 4];
-            uint16_t fl = ((uint16_t)frame_buf[off + 1] << 8) | frame_buf[off + 2];
+            uint32_t fl = ((uint32_t)frame_buf[off] << 16) |
+                          ((uint32_t)frame_buf[off + 1] << 8) |
+                          frame_buf[off + 2];
             if (off + 9 + fl > (size_t)flen) break;
-            uint32_t fsid = ((uint32_t)frame_buf[off + 5] << 24) | ((uint32_t)frame_buf[off + 6] << 16) |
-                            ((uint32_t)frame_buf[off + 7] << 8) | (uint32_t)frame_buf[off + 8];
+            uint32_t fsid = ((uint32_t)(frame_buf[off + 5] & 0x7F) << 24) |
+                            ((uint32_t)frame_buf[off + 6] << 16) |
+                            ((uint32_t)frame_buf[off + 7] << 8) |
+                            (uint32_t)frame_buf[off + 8];
+
+            if (ftype == 0x06 && fl == 8 && !(fflags & 0x01)) {
+                uint8_t pong[17] = {0x00, 0x00, 0x08, 0x06, 0x01, 0, 0, 0, 0};
+                memcpy(pong + 9, frame_buf + off + 9, 8);
+                noise_send(ml, noise, pong, sizeof(pong));
+            } else if (ftype == 0x04 && !(fflags & 0x01)) {
+                uint8_t settings_ack[9] = {0x00, 0x00, 0x00, 0x04, 0x01, 0, 0, 0, 0};
+                noise_send(ml, noise, settings_ack, sizeof(settings_ack));
+            }
 
             if (fsid == sid) {
-                if (ftype == 0x01 && fl >= 1 && frame_buf[off + 9] == 0x88) {
-                    found = 1;
-                    strlcpy(detail, "200", sizeof(detail));
+                ESP_LOGI(TAG, "SetDNS rx frame: type=0x%02x flags=0x%02x len=%lu sid=%lu",
+                         ftype, fflags, (unsigned long)fl, (unsigned long)fsid);
+                if (ftype == 0x01 && fl >= 1) {
+                    uint8_t b0 = frame_buf[off + 9];
+                    ESP_LOGI(TAG, "SetDNS HEADERS b0=0x%02x b1=0x%02x b2=0x%02x",
+                             b0, fl >= 2 ? frame_buf[off + 10] : 0,
+                             fl >= 3 ? frame_buf[off + 11] : 0);
+                    if (b0 == 0x88) {
+                        got_status = 200;
+                        strlcpy(detail, "200", sizeof(detail));
+                        if (fflags & 0x01) found = 1;
+                    } else {
+                        got_status = -1;
+                        snprintf(detail, sizeof(detail), "http_hpack_0x%02x", b0);
+                        if (fflags & 0x01) stream_err = 1;
+                    }
                 } else if (ftype == 0x00) {
-                    if (fl > 0 && fl < sizeof(detail)) {
-                        memcpy(detail, frame_buf + off + 9, fl);
-                        detail[fl] = '\0';
+                    if (fl > 0) {
+                        size_t cpy = fl < sizeof(detail) - 1 ? fl : sizeof(detail) - 1;
+                        memcpy(detail, frame_buf + off + 9, cpy);
+                        detail[cpy] = '\0';
+                        ESP_LOGI(TAG, "SetDNS DATA: %s", detail);
                     }
-                    if (fl == 0 || (fflags & 0x01)) {
-                        found = 1;
+                    if (fflags & 0x01) {
+                        if (got_status == -1) {
+                            stream_err = 1;
+                        } else {
+                            found = 1;
+                        }
                     }
+                } else if (ftype == 0x03) {
+                    uint32_t rst_code = (fl >= 4) ?
+                        (((uint32_t)frame_buf[off + 9] << 24) |
+                         ((uint32_t)frame_buf[off + 10] << 16) |
+                         ((uint32_t)frame_buf[off + 11] << 8) |
+                         (uint32_t)frame_buf[off + 12]) : 0;
+                    snprintf(detail, sizeof(detail), "RST_STREAM(%lu)", (unsigned long)rst_code);
+                    stream_err = 1;
                 }
+            } else if (ftype == 0x07) {
+                ESP_LOGW(TAG, "SetDNS rx GOAWAY on stream 0");
             }
             off += 9 + fl;
         }
@@ -2460,8 +2529,9 @@ static int do_set_dns(microlink_t *ml, ml_noise_state_t *noise,
     struct timeval normal_tv = { .tv_sec = 5, .tv_usec = 0 };
     ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO, &normal_tv, sizeof(normal_tv));
 
-    ESP_LOGI(TAG, "SetDNS response: %s (found=%d)", found ? detail : "<no data>", found);
-    return found ? 0 : -1;
+    ESP_LOGI(TAG, "SetDNS response: %s (found=%d, status=%d)",
+             detail[0] ? detail : "<no data>", found, got_status);
+    return (found && !stream_err) ? 0 : -1;
 }
 
 

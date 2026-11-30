@@ -9,6 +9,7 @@
 #include "ml_cert.h"
 #endif
 #include <esp_netif.h>
+#include <esp_random.h>
 #include <esp_timer.h>
 #include <cJSON.h>
 #include <string.h>
@@ -18,6 +19,7 @@
 #include "ready_probe.h"
 #include "state.h"
 #include "wake.h"
+#include "wake_gate_logic.h"
 #include "wol.h"
 #include "server_client.h"
 #include "automation.h"
@@ -43,6 +45,44 @@ static const char *TAG = "web";
 
 static httpd_handle_t s_server = NULL;
 static httpd_handle_t s_server_funnel = NULL;
+
+#define WAKE_TOKEN_TTL_MS 300000UL
+static wake_gate_tokens_t s_wake_tokens;
+static bool               s_wake_tokens_inited = false;
+static portMUX_TYPE       s_wake_tokens_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static bool is_funnel_req(const httpd_req_t *req) {
+    return (s_server_funnel != NULL && req != NULL && req->handle == s_server_funnel);
+}
+
+static uint32_t web_now_ms(void) {
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+static void issue_wake_token(char *out_hex, size_t out_size) {
+    uint32_t now = web_now_ms();
+    uint32_t r1 = esp_random();
+    uint32_t r2 = esp_random();
+    portENTER_CRITICAL(&s_wake_tokens_mux);
+    if (!s_wake_tokens_inited) {
+        wake_gate_tokens_init(&s_wake_tokens);
+        s_wake_tokens_inited = true;
+    }
+    wake_gate_issue_token(&s_wake_tokens, now, r1, r2, out_hex, out_size);
+    portEXIT_CRITICAL(&s_wake_tokens_mux);
+}
+
+static bool consume_wake_token(const char *hex) {
+    uint32_t now = web_now_ms();
+    portENTER_CRITICAL(&s_wake_tokens_mux);
+    if (!s_wake_tokens_inited) {
+        wake_gate_tokens_init(&s_wake_tokens);
+        s_wake_tokens_inited = true;
+    }
+    bool ok = wake_gate_consume_token(&s_wake_tokens, now, hex, WAKE_TOKEN_TTL_MS);
+    portEXIT_CRITICAL(&s_wake_tokens_mux);
+    return ok;
+}
 
 // TECHO DE SEGURIDAD, ya no el camino normal.
 //
@@ -135,7 +175,6 @@ static esp_err_t handle_wol(httpd_req_t *req) {
 
 static esp_err_t handle_status(httpd_req_t *req) {
     ESP_LOGI(TAG, "GET /status");
-    automation_kick();
     server_state_t st = state_get();
     uint32_t in_ms = state_entered_at_ms();
     uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
@@ -166,7 +205,6 @@ static esp_err_t handle_status(httpd_req_t *req) {
 
 static esp_err_t handle_portmap(httpd_req_t *req) {
     ESP_LOGI(TAG, "GET /portmap");
-    automation_kick();
 
     int count = 0;
     portmap_entry_t entries[PORTMAP_MAX_ENTRIES];
@@ -200,16 +238,28 @@ static esp_err_t handle_portmap(httpd_req_t *req) {
     return ESP_OK;
 }
 
+static esp_err_t handle_robots(httpd_req_t *req) {
+    send_text(req, "200 OK", "User-agent: *\nDisallow: /\n");
+    return ESP_OK;
+}
+
 static esp_err_t handle_root(httpd_req_t *req) {
-    automation_kick();
-    const char *html =
+    bool funnel = is_funnel_req(req);
+    const char *wol_btn = funnel ? "" : "<a class='btn btn-sec' href='/wol'>⚡ Enviar WOL ahora</a>";
+    char *html = malloc(1800);
+    if (!html) {
+        httpd_resp_send_500(req);
+        return ESP_ERR_NO_MEM;
+    }
+    int len = snprintf(html, 1800,
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='robots' content='noindex,nofollow'>"
         "<title>ESP32 Remote Control</title>"
         "<style>"
         "body{font-family:system-ui,-apple-system,sans-serif;background:#121212;color:#eee;margin:0;padding:24px;display:flex;flex-direction:column;align-items:center;}"
         "h1{color:#4ade80;margin-bottom:8px;font-size:24px;}p{color:#aaa;margin-top:0;font-size:14px;}"
-        ".grid{display:flex;flex-direction:column;gap:12px;width:100%;max-width:380px;margin-top:16px;}"
+        ".grid{display:flex;flex-direction:column;gap:12px;width:100%%;max-width:380px;margin-top:16px;}"
         ".btn{padding:14px 18px;background:#2563eb;color:#fff;text-decoration:none;border-radius:12px;text-align:center;font-weight:600;font-size:15px;box-shadow:0 4px 12px rgba(0,0,0,0.3);}"
         ".btn:hover{background:#1d4ed8;}"
         ".btn-primary{background:#059669;}"
@@ -218,16 +268,24 @@ static esp_err_t handle_root(httpd_req_t *req) {
         ".btn-sec:hover{background:#3f3f46;}"
         "</style></head><body>"
         "<h1>ESP32 Remote Control</h1>"
-        "<p>Entrada pública Tailscale con Auto-WOL</p>"
+        "<p>Entrada Tailscale con Gate de acceso</p>"
         "<div class='grid'>"
-        "<a class='btn btn-primary' href='/app'>🍔 Entrar a the web app (Auto-WOL)</a>"
+        "<a class='btn btn-primary' href='/app'>🍔 Entrar a the web app</a>"
         "<a class='btn' href='/monitor'>📊 Monitor (:8085)</a>"
-        "<a class='btn btn-sec' href='/kiosk'>✨ Entrar a Kiubart (Auto-WOL)</a>"
-        "<a class='btn btn-sec' href='/wol'>⚡ Enviar WOL ahora</a>"
+        "<a class='btn btn-sec' href='/kiosk'>✨ Entrar a Kiubart</a>"
+        "%s"
         "<a class='btn btn-sec' href='/status'>ℹ️ Estado del Sistema (/status)</a>"
-        "</div></body></html>";
+        "</div></body></html>",
+        wol_btn);
+    if (len <= 0 || len >= 1800) {
+        free(html);
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_send(req, html, strlen(html));
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_send(req, html, len);
+    free(html);
     return ESP_OK;
 }
 
@@ -356,6 +414,7 @@ static esp_err_t send_wake_splash(httpd_req_t *req, const char *target_url, cons
     int len = snprintf(buf, 2500,
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='robots' content='noindex,nofollow'>"
         "<noscript><meta http-equiv='refresh' content='8'></noscript>"
         "<title>%s</title>"
         "<style>"
@@ -409,48 +468,266 @@ static esp_err_t send_wake_splash(httpd_req_t *req, const char *target_url, cons
     return ESP_OK;
 }
 
+static esp_err_t send_wake_confirm_page(httpd_req_t *req, const char *target_url,
+                                          const char *title, const char *wake_reason,
+                                          const char *token) {
+    char *buf = malloc(3600);
+    if (!buf) {
+        httpd_resp_send_500(req);
+        return ESP_ERR_NO_MEM;
+    }
+    int len = snprintf(buf, 3600,
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='robots' content='noindex,nofollow'>"
+        "<title>%s</title>"
+        "<style>"
+        "body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;"
+        "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box}"
+        ".c{background:#1e293b;border:1px solid #334155;border-radius:20px;padding:32px;max-width:440px;width:100%%;"
+        "text-align:center;box-shadow:0 20px 25px -5px rgba(0,0,0,0.5)}"
+        "h2{margin:10px 0 8px;font-size:20px;color:#38bdf8}"
+        "p{color:#94a3b8;font-size:14px;margin:8px 0 18px;line-height:1.5}"
+        ".l{display:none;width:36px;height:36px;border:3px solid #334155;border-top-color:#38bdf8;border-radius:50%%;"
+        "animation:s 1s linear infinite;margin:0 auto 16px}"
+        "@keyframes s{to{transform:rotate(360deg)}}"
+        ".st{background:#0f172a;padding:10px;border-radius:10px;font-family:monospace;font-size:12px;color:#a7f3d0;margin-bottom:18px}"
+        ".btn{display:inline-block;padding:12px 24px;background:#059669;color:#fff;border:0;border-radius:10px;"
+        "font-weight:700;font-size:15px;cursor:pointer;width:100%%}"
+        ".btn:hover{background:#047857}.btn:disabled{opacity:.6;cursor:wait}"
+        ".b{display:inline-block;margin-top:12px;color:#93c5fd;text-decoration:none;font-size:13px}"
+        "</style></head><body>"
+        "<div class='c'><div style='font-size:40px'>🌙</div><div class='l' id='sp'></div>"
+        "<h2>%s</h2>"
+        "<p id='desc'>El servidor está apagado o en reposo. Confirma para enviar la señal de encendido (WOL).</p>"
+        "<div class='st' id='st'>Esperando confirmación...</div>"
+        "<button class='btn' id='btn' onclick='w()'>⚡ Encender servidor</button>"
+        "<div><a class='b' href='%s'>Entrar directo</a></div></div>"
+        "<script>"
+        "const t='%s',tok='%s',rs='%s';"
+        "function c(){fetch('/ready',{cache:'no-store'}).then(r=>r.json()).then(d=>{"
+        "if(d.ready){document.getElementById('st').innerText='¡Servidor listo! Conectando...';window.location.href=t;}"
+        "else{var e=(d.state==='ON')?'Levantando el sistema del negocio...':"
+        "(d.wake_pending?('Despertando servidor... (WOL intento '+d.wake_attempts+')'):'Iniciando servidor...');"
+        "document.getElementById('st').innerText=e;setTimeout(c,1500)}}"
+        "}).catch(()=>setTimeout(c,1500))}"
+        "function w(){"
+        "var b=document.getElementById('btn');b.disabled=true;"
+        "document.getElementById('st').innerText='Enviando solicitud de encendido...';"
+        "fetch('/wake',{method:'POST',headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({token:tok,path:rs})}).then(r=>r.json().then(d=>({s:r.status,d:d}))).then(x=>{"
+        "if(x.s===200||x.s===202){"
+        "document.getElementById('sp').style.display='block';"
+        "document.getElementById('desc').innerText='Se envió la señal de encendido (WOL). Conectando en cuanto esté listo...';"
+        "b.style.display='none';c();"
+        "}else{"
+        "document.getElementById('st').innerText='Bloqueado: '+(x.d.message||x.d.error||'recarga la página');"
+        "b.disabled=false;}"
+        "}).catch(()=>{document.getElementById('st').innerText='Error de red, intenta nuevamente.';b.disabled=false;})}"
+        "</script></body></html>",
+        title, title, target_url, target_url, token, wake_reason);
+
+    if (len <= 0 || len >= 3600) {
+        free(buf);
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_send(req, buf, len);
+    free(buf);
+    return ESP_OK;
+}
+
+static esp_err_t send_wake_hours_blocked(httpd_req_t *req, uint16_t ws, uint16_t we) {
+    char *buf = malloc(1600);
+    if (!buf) {
+        httpd_resp_send_500(req);
+        return ESP_ERR_NO_MEM;
+    }
+    int len = snprintf(buf, 1600,
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='robots' content='noindex,nofollow'>"
+        "<title>Fuera de horario</title>"
+        "<style>"
+        "body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;"
+        "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box}"
+        ".c{background:#1e293b;border:1px solid #334155;border-radius:20px;padding:32px;max-width:440px;width:100%%;"
+        "text-align:center}"
+        "h2{margin:10px 0 8px;font-size:20px;color:#fbbf24}p{color:#94a3b8;font-size:14px;line-height:1.5}"
+        "</style></head><body>"
+        "<div class='c'><div style='font-size:40px'>🔒</div>"
+        "<h2>Encendido automático restringido</h2>"
+        "<p>El encendido desde el acceso público solo está habilitado entre "
+        "<b>%02u:%02u</b> y <b>%02u:%02u</b> (hora Perú).</p>"
+        "<p>Si necesitas encender el servidor ahora, usa Telegram (<code>/wake</code>) o accede desde la red local/Tailnet.</p>"
+        "</div></body></html>",
+        (unsigned)(ws / 60), (unsigned)(ws % 60),
+        (unsigned)(we / 60), (unsigned)(we % 60));
+
+    if (len <= 0 || len >= 1600) {
+        free(buf);
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    httpd_resp_set_status(req, "403 Forbidden");
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_send(req, buf, len);
+    free(buf);
+    return ESP_OK;
+}
+
+static esp_err_t handle_funnel_or_lan_wake(httpd_req_t *req, const char *location,
+                                           const char *splash_title, const char *wake_reason) {
+    server_state_t st = state_get();
+    bool tcp_up = server_verified_alive(st, state_last_poll_tcp_alive());
+
+    if (tcp_up) {
+        ESP_LOGI(TAG, "%s: alive, redirect -> %s", wake_reason, location);
+        httpd_resp_set_status(req, "302 Found");
+        httpd_resp_set_hdr(req, "Location", location);
+        httpd_resp_set_hdr(req, "Connection", "close");
+        httpd_resp_send(req, NULL, 0);
+        return ESP_OK;
+    }
+
+    if (!is_funnel_req(req)) {
+        automation_kick();
+        ESP_LOGI(TAG, "%s (LAN/Tailnet): server down (st=%s), wake_request",
+                 wake_reason, server_state_str(st));
+        wake_request(wake_reason);
+        return send_wake_splash(req, location, splash_title);
+    }
+
+    // Funnel público (:443): nunca encender en un GET directo.
+    wake_status_t ws_stat;
+    wake_get_status(&ws_stat);
+    if (ws_stat.pending) {
+        return send_wake_splash(req, location, splash_title);
+    }
+
+    uint16_t wstart = 0, wend = 0;
+    if (!automation_is_public_wake_allowed(&wstart, &wend)) {
+        ESP_LOGW(TAG, "%s (Funnel): bloqueado por horario [%02u:%02u..%02u:%02u)",
+                 wake_reason,
+                 (unsigned)(wstart / 60), (unsigned)(wstart % 60),
+                 (unsigned)(wend / 60), (unsigned)(wend % 60));
+        return send_wake_hours_blocked(req, wstart, wend);
+    }
+
+    char token[WAKE_GATE_TOKEN_HEX_LEN];
+    issue_wake_token(token, sizeof(token));
+    ESP_LOGI(TAG, "%s (Funnel): sirviendo confirmación manual (sin WOL en GET)", wake_reason);
+    return send_wake_confirm_page(req, location, splash_title, wake_reason, token);
+}
+
+static esp_err_t handle_wake_post(httpd_req_t *req) {
+    uint16_t wstart = 0, wend = 0;
+    if (!automation_is_public_wake_allowed(&wstart, &wend)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_hdr(req, "Connection", "close");
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "{\"ok\":false,\"error\":\"outside_wake_hours\",\"message\":\"Fuera de horario (%02u:%02u-%02u:%02u)\"}",
+                 (unsigned)(wstart / 60), (unsigned)(wstart % 60),
+                 (unsigned)(wend / 60), (unsigned)(wend % 60));
+        httpd_resp_send(req, msg, strlen(msg));
+        return ESP_OK;
+    }
+
+    if (req->content_len <= 0 || req->content_len > 512) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_hdr(req, "Connection", "close");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"invalid_body\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+    char body[513];
+    int total = 0;
+    while (total < req->content_len) {
+        int n = httpd_req_recv(req, body + total, req->content_len - total);
+        if (n <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "recv");
+            return ESP_FAIL;
+        }
+        total += n;
+    }
+    body[total] = 0;
+
+    cJSON *doc = cJSON_Parse(body);
+    if (!doc) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_hdr(req, "Connection", "close");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"bad_json\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
+    const cJSON *tok = cJSON_GetObjectItemCaseSensitive(doc, "token");
+    const cJSON *pth = cJSON_GetObjectItemCaseSensitive(doc, "path");
+    const char *tok_str = (cJSON_IsString(tok) && tok->valuestring) ? tok->valuestring : "";
+    const char *path_str = (cJSON_IsString(pth) && pth->valuestring && pth->valuestring[0]) ? pth->valuestring : "funnel";
+
+    char reason[24];
+    snprintf(reason, sizeof(reason), "funnel:%s", path_str);
+
+    if (!consume_wake_token(tok_str)) {
+        cJSON_Delete(doc);
+        ESP_LOGW(TAG, "POST /wake rechazado: token invalido o expirado (%s)", reason);
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_hdr(req, "Connection", "close");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"invalid_token\",\"message\":\"Token inválido o expirado, recarga la página\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+    cJSON_Delete(doc);
+
+    automation_kick();
+    esp_err_t err = wake_request(reason);
+    if (err != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    state_mark_known_on();
+    ready_arm();
+
+    char tg_msg[128];
+    snprintf(tg_msg, sizeof(tg_msg), "Funnel público: encendido confirmado desde '%s'.", reason);
+    telegram_broadcast(tg_msg);
+
+    httpd_resp_set_status(req, "202 Accepted");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
 static esp_err_t handle_gate(httpd_req_t *req) {
     ESP_LOGI(TAG, "GET /gate");
-    automation_kick();
 
-    // Determine redirect target based on which server received the request
     const char *location;
     char buf[192];
 
-    if (req->handle == s_server_funnel && strlen(CONFIG_SERVER_FUNNEL_URL) > 0) {
-        // Request came via Tailscale Funnel (:443) — redirect to server Funnel URL
+    if (is_funnel_req(req) && strlen(CONFIG_SERVER_FUNNEL_URL) > 0) {
         location = CONFIG_SERVER_FUNNEL_URL;
     } else {
-        // Request came via LAN/Tailscale direct (:80) — redirect to server Tailscale IP
         snprintf(buf, sizeof(buf), "http://%s:%u/",
                  CONFIG_SERVER_TS_IP, (unsigned)8080);
         location = buf;
     }
 
-    server_state_t st = state_get();
-    bool tcp_up = server_verified_alive(st, state_last_poll_tcp_alive());
-
-    if (!tcp_up) {
-        ESP_LOGI(TAG, "gate: server down or not verified ON (st=%s), "
-                      "pidiendo despertar al supervisor",
-                 server_state_str(st));
-        wake_request("gate");
-        return send_wake_splash(req, location, "Iniciando server (/gate)...");
-    }
-
-    ESP_LOGI(TAG, "gate: alive, direct redirect -> %s", location);
-    httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", location);
-    httpd_resp_set_hdr(req, "Connection", "close");
-    httpd_resp_send(req, NULL, 0);
-    return ESP_OK;
+    return handle_funnel_or_lan_wake(req, location, "Iniciando server (/gate)...", "gate");
 }
 
 // ─── /monitor: wake-on-demand + redirect to Monitor (:8085) ──────
 
 static esp_err_t handle_monitor(httpd_req_t *req) {
     ESP_LOGI(TAG, "GET /monitor (redirect to Monitor)");
-    automation_kick();
 
     char location[192];
 #ifdef CONFIG_SERVER_MONITOR_PORT
@@ -460,30 +737,13 @@ static esp_err_t handle_monitor(httpd_req_t *req) {
 #endif
     snprintf(location, sizeof(location), "http://%s:%u/", CONFIG_SERVER_TS_IP, port);
 
-    server_state_t st = state_get();
-    bool tcp_up = server_verified_alive(st, state_last_poll_tcp_alive());
-
-    if (!tcp_up) {
-        ESP_LOGI(TAG, "monitor: server down or not verified ON (st=%s), "
-                      "pidiendo despertar al supervisor",
-                 server_state_str(st));
-        wake_request("monitor");
-        return send_wake_splash(req, location, "Iniciando Monitor (:8085)...");
-    }
-
-    ESP_LOGI(TAG, "monitor: alive, redirect -> %s", location);
-    httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", location);
-    httpd_resp_set_hdr(req, "Connection", "close");
-    httpd_resp_send(req, NULL, 0);
-    return ESP_OK;
+    return handle_funnel_or_lan_wake(req, location, "Iniciando Monitor (:8085)...", "monitor");
 }
 
 // ─── /app: path-based redirect to server Funnel (with WOL) ──────────
 
 static esp_err_t handle_app(httpd_req_t *req) {
     ESP_LOGI(TAG, "GET /app");
-    automation_kick();
 
     if (strlen(CONFIG_GATE_APP_URL) == 0) {
         ESP_LOGW(TAG, "app: GATE_APP_URL not configured, returning 503");
@@ -492,9 +752,6 @@ static esp_err_t handle_app(httpd_req_t *req) {
         return ESP_OK;
     }
 
-    // Strip /app prefix from req->uri, append rest to CONFIG_GATE_APP_URL.
-    // Ej: req->uri = "/app" → rest = "/" → "https://server.tailXXXX.ts.net/"
-    //     req->uri = "/app/admin/qr" → rest = "/admin/qr" → "https://.../admin/qr"
     const char *uri = req->uri;
     const char *rest = (strncmp(uri, "/app", 7) == 0) ? uri + 7 : uri;
     size_t base_len = strlen(CONFIG_GATE_APP_URL);
@@ -508,30 +765,13 @@ static esp_err_t handle_app(httpd_req_t *req) {
     char loc[600];
     snprintf(loc, sizeof(loc), "%s%s", CONFIG_GATE_APP_URL, rest);
 
-    // Auto-WOL: si server no está confirmado como ON y respondiendo TCP, enviar ráfaga WOL y mostrar splash
-    server_state_t st = state_get();
-    bool tcp_up = server_verified_alive(st, state_last_poll_tcp_alive());
-    if (!tcp_up) {
-        ESP_LOGI(TAG, "app: server down or not verified ON (st=%s), "
-                      "pidiendo despertar al supervisor",
-                 server_state_str(st));
-        wake_request("app");
-        return send_wake_splash(req, loc, "Despertando the web app...");
-    }
-
-    ESP_LOGI(TAG, "app: alive, redirect -> %s", loc);
-    httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", loc);
-    httpd_resp_set_hdr(req, "Connection", "close");
-    httpd_resp_send(req, NULL, 0);
-    return ESP_OK;
+    return handle_funnel_or_lan_wake(req, loc, "Despertando the web app...", "app");
 }
 
 // ─── /kiosk: path-based redirect to server Funnel (with WOL) ──────────
 
 static esp_err_t handle_kiubart(httpd_req_t *req) {
     ESP_LOGI(TAG, "GET /kiosk");
-    automation_kick();
 
 #ifndef CONFIG_GATE_KIUBART_URL
 #define CONFIG_GATE_KIUBART_URL "https://server.tailXXXX.ts.net/app"
@@ -544,9 +784,6 @@ static esp_err_t handle_kiubart(httpd_req_t *req) {
         return ESP_OK;
     }
 
-    // Strip /kiosk prefix from req->uri, append rest to CONFIG_GATE_KIUBART_URL.
-    // Ej: req->uri = "/kiosk" → rest = "" → "https://server.tailXXXX.ts.net/app"
-    //     req->uri = "/kiosk/admin" → rest = "/admin" → "https://.../kiosk/admin"
     const char *uri = req->uri;
     const char *rest = (strncmp(uri, "/kiosk", 8) == 0) ? uri + 8 : uri;
     size_t base_len = strlen(CONFIG_GATE_KIUBART_URL);
@@ -558,23 +795,7 @@ static esp_err_t handle_kiubart(httpd_req_t *req) {
     char loc[600];
     snprintf(loc, sizeof(loc), "%s%s", CONFIG_GATE_KIUBART_URL, rest);
 
-    // Auto-WOL para server: Kiubart corre en server
-    server_state_t st = state_get();
-    bool tcp_up = server_verified_alive(st, state_last_poll_tcp_alive());
-    if (!tcp_up) {
-        ESP_LOGI(TAG, "kiubart: server down or not verified ON (st=%s), "
-                      "pidiendo despertar al supervisor",
-                 server_state_str(st));
-        wake_request("kiubart");
-        return send_wake_splash(req, loc, "Despertando Kiubart...");
-    }
-
-    ESP_LOGI(TAG, "kiubart: alive, redirect -> %s", loc);
-    httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", loc);
-    httpd_resp_set_hdr(req, "Connection", "close");
-    httpd_resp_send(req, NULL, 0);
-    return ESP_OK;
+    return handle_funnel_or_lan_wake(req, loc, "Despertando Kiubart...", "kiubart");
 }
 
 // ─── /schedule: read/modify scheduled daily wake/off (LAN or Funnel) ────
@@ -645,6 +866,8 @@ static esp_err_t handle_autoset(httpd_req_t *req) {
         cJSON_AddNumberToObject(root, "off_after_min", cfg.off_after_min);
         cJSON_AddNumberToObject(root, "quiet_start_min", cfg.quiet_start_min);
         cJSON_AddNumberToObject(root, "quiet_end_min", cfg.quiet_end_min);
+        cJSON_AddNumberToObject(root, "wake_start_min", cfg.wake_start_min);
+        cJSON_AddNumberToObject(root, "wake_end_min", cfg.wake_end_min);
         cJSON_AddStringToObject(root, "state", server_state_str(state_get()));
         cJSON_AddNumberToObject(root, "kick_ok", 1);
         char *body = cJSON_PrintUnformatted(root);
@@ -696,6 +919,14 @@ static esp_err_t handle_autoset(httpd_req_t *req) {
     const cJSON *qe = cJSON_GetObjectItem(root, "quiet_end_min");
     if (qe != NULL && cJSON_IsNumber(qe) && qe->valueint >= 0 && qe->valueint < 1440)
         cfg.quiet_end_min = (uint16_t)qe->valueint;
+
+    const cJSON *ws_j = cJSON_GetObjectItem(root, "wake_start_min");
+    if (ws_j != NULL && cJSON_IsNumber(ws_j) && ws_j->valueint >= 0 && ws_j->valueint < 1440)
+        cfg.wake_start_min = (uint16_t)ws_j->valueint;
+
+    const cJSON *we_j = cJSON_GetObjectItem(root, "wake_end_min");
+    if (we_j != NULL && cJSON_IsNumber(we_j) && we_j->valueint >= 0 && we_j->valueint < 1440)
+        cfg.wake_end_min = (uint16_t)we_j->valueint;
 
     cJSON_Delete(root);
     esp_err_t err = automation_set_config(&cfg);
@@ -848,7 +1079,6 @@ static esp_err_t handle_notify_unready(httpd_req_t *req) {
 
 static esp_err_t handle_diag(httpd_req_t *req) {
     ESP_LOGI(TAG, "GET /diag");
-    automation_kick();
 
     server_state_t st = state_get();
     const char *peer_ip = gate_peer_ip(req);
@@ -1067,18 +1297,18 @@ static esp_err_t handle_diag_outage(httpd_req_t *req);
 
 
 static const httpd_uri_t s_uris_public[] = {
-    { .uri = "/",        .method = HTTP_GET, .handler = handle_root   },
-    { .uri = "/wol",     .method = HTTP_GET, .handler = handle_wol    },
-    { .uri = "/status",  .method = HTTP_GET, .handler = handle_status },
-    { .uri = "/test_tg", .method = HTTP_GET, .handler = handle_test_tg},
-    { .uri = "/gate",     .method = HTTP_GET, .handler = handle_gate    },
-    { .uri = "/monitor*", .method = HTTP_GET, .handler = handle_monitor },
-    { .uri = "/app*",  .method = HTTP_GET, .handler = handle_app  },
-    { .uri = "/kiosk*", .method = HTTP_GET, .handler = handle_kiubart },
-      { .uri = "/ready",   .method = HTTP_GET, .handler = handle_ready  },
-      { .uri = "/diag",    .method = HTTP_GET, .handler = handle_diag   },
-    { .uri = "/portmap", .method = HTTP_GET, .handler = handle_portmap},
-    { .uri = "/schedule",.method = HTTP_GET, .handler = handle_schedule},
+    { .uri = "/",           .method = HTTP_GET,  .handler = handle_root      },
+    { .uri = "/robots.txt", .method = HTTP_GET,  .handler = handle_robots    },
+    { .uri = "/wake",       .method = HTTP_POST, .handler = handle_wake_post },
+    { .uri = "/status",     .method = HTTP_GET,  .handler = handle_status    },
+    { .uri = "/gate",       .method = HTTP_GET,  .handler = handle_gate      },
+    { .uri = "/monitor*",   .method = HTTP_GET,  .handler = handle_monitor   },
+    { .uri = "/app*",    .method = HTTP_GET,  .handler = handle_app    },
+    { .uri = "/kiosk*",   .method = HTTP_GET,  .handler = handle_kiubart   },
+    { .uri = "/ready",      .method = HTTP_GET,  .handler = handle_ready     },
+    { .uri = "/diag",       .method = HTTP_GET,  .handler = handle_diag      },
+    { .uri = "/portmap",    .method = HTTP_GET,  .handler = handle_portmap   },
+    { .uri = "/schedule",   .method = HTTP_GET,  .handler = handle_schedule  },
 };
 
 #if CONFIG_ESP_HTTPS_SERVER_ENABLE
@@ -1086,6 +1316,7 @@ static const httpd_uri_t s_uris_public[] = {
 static esp_err_t handle_api_cert_set(httpd_req_t *req);
 static esp_err_t handle_api_cert_info(httpd_req_t *req);
 static esp_err_t handle_api_cert_delete(httpd_req_t *req);
+static esp_err_t handle_api_cert_renew(httpd_req_t *req);
 static esp_err_t handle_funnel_status(httpd_req_t *req);
 static esp_err_t handle_funnel_on(httpd_req_t *req);
 static esp_err_t handle_funnel_off(httpd_req_t *req);
@@ -1096,21 +1327,24 @@ static esp_err_t handle_diag_sockets(httpd_req_t *req);
 
 
 static const httpd_uri_t s_uris_private[] = {
-    { .uri = "/api/cert/set",  .method = HTTP_POST,   .handler = handle_api_cert_set },
-    { .uri = "/api/cert/info", .method = HTTP_GET,    .handler = handle_api_cert_info },
-    { .uri = "/api/cert",      .method = HTTP_DELETE, .handler = handle_api_cert_delete },
-    { .uri = "/autoset",       .method = HTTP_GET,    .handler = handle_autoset },
-      { .uri = "/notify/ready", .method = HTTP_GET,  .handler = handle_notify_ready },
-      { .uri = "/notify/unready", .method = HTTP_GET,  .handler = handle_notify_unready },
-    { .uri = "/autoset",       .method = HTTP_POST,   .handler = handle_autoset },
-    { .uri = "/diag/outage",   .method = HTTP_POST,   .handler = handle_diag_outage },
-    { .uri = "/schedule",      .method = HTTP_POST,   .handler = handle_schedule },
-    { .uri = "/funnel/status", .method = HTTP_GET,    .handler = handle_funnel_status },
-    { .uri = "/funnel/on",     .method = HTTP_GET,    .handler = handle_funnel_on },
-    { .uri = "/funnel/off",    .method = HTTP_GET,    .handler = handle_funnel_off },
-    { .uri = "/funnel/check",  .method = HTTP_GET,    .handler = handle_funnel_check },
-    { .uri = "/funnel/refresh",.method = HTTP_GET,    .handler = handle_funnel_refresh },
-    { .uri = "/diag/sockets",  .method = HTTP_GET,    .handler = handle_diag_sockets },
+    { .uri = "/wol",            .method = HTTP_GET,    .handler = handle_wol            },
+    { .uri = "/test_tg",        .method = HTTP_GET,    .handler = handle_test_tg        },
+    { .uri = "/api/cert/set",   .method = HTTP_POST,   .handler = handle_api_cert_set   },
+    { .uri = "/api/cert/info",  .method = HTTP_GET,    .handler = handle_api_cert_info  },
+    { .uri = "/api/cert/renew", .method = HTTP_POST,   .handler = handle_api_cert_renew },
+    { .uri = "/api/cert",       .method = HTTP_DELETE, .handler = handle_api_cert_delete},
+    { .uri = "/autoset",        .method = HTTP_GET,    .handler = handle_autoset        },
+    { .uri = "/notify/ready",   .method = HTTP_GET,    .handler = handle_notify_ready   },
+    { .uri = "/notify/unready", .method = HTTP_GET,    .handler = handle_notify_unready },
+    { .uri = "/autoset",        .method = HTTP_POST,   .handler = handle_autoset        },
+    { .uri = "/diag/outage",    .method = HTTP_POST,   .handler = handle_diag_outage    },
+    { .uri = "/schedule",       .method = HTTP_POST,   .handler = handle_schedule       },
+    { .uri = "/funnel/status",  .method = HTTP_GET,    .handler = handle_funnel_status  },
+    { .uri = "/funnel/on",      .method = HTTP_GET,    .handler = handle_funnel_on      },
+    { .uri = "/funnel/off",     .method = HTTP_GET,    .handler = handle_funnel_off     },
+    { .uri = "/funnel/check",   .method = HTTP_GET,    .handler = handle_funnel_check   },
+    { .uri = "/funnel/refresh", .method = HTTP_GET,    .handler = handle_funnel_refresh },
+    { .uri = "/diag/sockets",   .method = HTTP_GET,    .handler = handle_diag_sockets   },
 };
 #endif
 
@@ -1209,7 +1443,7 @@ esp_err_t web_server_start(void) {
     // arrancaba y no se veia nada (ni el portal ni /diag). Con 24 hay margen.
     // Ahora son 12 publicos + 14 privados (los 5 endpoints /funnel/*)
     // -> 26: subimos a 32.
-    config.max_uri_handlers = 32;
+    config.max_uri_handlers = 36;
 
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {
@@ -1566,6 +1800,21 @@ static esp_err_t handle_api_cert_delete(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, "{\"status\":\"cleared\"}\n", 19);
     return ESP_OK;
+}
+
+
+
+static esp_err_t handle_api_cert_renew(httpd_req_t *req) {
+#if CONFIG_ML_ACME_ENABLED
+    extern void acme_request_renew(void);
+    acme_request_renew();
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, "{\"status\":\"renewal_requested\"}\n", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+#else
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ACME disabled");
+    return ESP_FAIL;
+#endif
 }
 
 

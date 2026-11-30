@@ -387,18 +387,19 @@ menu "ESP32 Remote Control"
 
     menu "Inactivity Automation"
         config AUTO_SUSPEND_AFTER_MIN
-            int "Minutes of inactivity before sending /suspend to server"
-            default 20
-            range 1 1440
+            int "Minutes of inactivity before sending /suspend to server (0=disabled on ESP32)"
+            default 0
+            range 0 1440
             help
                 Si el servidor está ON y no hay interacción durante este
                 tiempo, el ESP32 le envía POST /suspend (S3 RAM). Setear en
-                0 deshabilita auto-suspend (no recomendado — sin esto, el
-                flag `enabled` solo controla auto-off).
+                0 deshabilita auto-suspend en el ESP32 (recomendado cuando
+                server controla su propia suspensión por actividad real; el
+                ESP32 sigue detectando S3 y ejecutando auto-off a S5).
 
         config AUTO_OFF_AFTER_MIN
             int "Minutes after /suspend (or after last interaction) before /off"
-            default 15
+            default 10
             range 0 1440
             help
                 Si el servidor lleva este tiempo en S3 (o en S0 sin uso), y
@@ -424,6 +425,24 @@ menu "ESP32 Remote Control"
                 Fin (exclusivo) del rango horario donde el auto-off se suprime.
                 Default 1200 = 20:00. Auto-suspend sigue activo durante el
                 horario protegido — solo el apagado final se suprime.
+
+        config AUTO_WAKE_START_MIN
+            int "Public Funnel auto-WOL allowed start (minutes from midnight, Peru local time)"
+            default 0
+            range 0 1439
+            help
+                Inicio del rango horario en el que el Funnel público puede
+                despertar server. Si start == end (default 0..0), la
+                restricción horaria está deshabilitada (permitido 24/7).
+
+        config AUTO_WAKE_END_MIN
+            int "Public Funnel auto-WOL allowed end (minutes from midnight, Peru local time)"
+            default 0
+            range 0 1439
+            help
+                Fin (exclusivo) del rango horario en el que el Funnel público
+                puede despertar server. Si start == end (default 0..0), la
+                restricción horaria está deshabilitada (permitido 24/7).
 
         config AUTO_DEFAULT_ENABLED
             bool "Enable automation by default at first boot"

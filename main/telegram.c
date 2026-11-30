@@ -534,6 +534,7 @@ static void handle_command(int64_t chat_id, const char *cmd, size_t cmd_len, con
         handle_schedule_cmd(chat_id, args);
     } else if (cmd_len == 6 && strncmp(cmd, "reboot", 6) == 0) {
         handle_reboot_cmd(chat_id, args);
+    } else if (cmd_len == 8 && strncmp(cmd, "listauth", 8) == 0) {
         char buf[512];
         int p = snprintf(buf, sizeof(buf), "Authorized chat IDs (%d):\n", g_auth_ids_count);
         for (int i = 0; i < g_auth_ids_count && p < (int)sizeof(buf) - 32; i++) {
@@ -555,12 +556,13 @@ static void handle_command(int64_t chat_id, const char *cmd, size_t cmd_len, con
             telegram_send_text(chat_id,
                 "Usage:\n"
                 "/autoset enabled 0|1\n"
-                "/autoset suspend <min>\n"
+                "/autoset suspend <min> (0=server-controlled)\n"
                 "/autoset off <min>\n"
                 "/autoset quiet HH:MM-HH:MM\n"
+                "/autoset wakehours HH:MM-HH:MM | off\n"
                 "/autoset defaults\n"
                 "Multiple pairs in one command:\n"
-                "/autoset suspend 20 off 15");
+                "/autoset suspend 0 off 15 wakehours 07:00-22:30");
             return;
         }
 
@@ -620,8 +622,8 @@ static void handle_command(int64_t chat_id, const char *cmd, size_t cmd_len, con
                 }
             } else if (strcmp(key, "suspend") == 0) {
                 int v = atoi(val);
-                if (v < 1 || v > 1440) {
-                    telegram_send_text(chat_id, "ERR: suspend expects 1..1440 minutes");
+                if (v < 0 || v > 1440) {
+                    telegram_send_text(chat_id, "ERR: suspend expects 0..1440 minutes (0 disables on ESP32)");
                     return;
                 }
                 cfg.suspend_after_min = (uint16_t)v;
@@ -651,10 +653,33 @@ static void handle_command(int64_t chat_id, const char *cmd, size_t cmd_len, con
                 }
                 cfg.quiet_start_min = (uint16_t)qs;
                 cfg.quiet_end_min   = (uint16_t)qe;
+            } else if (strcmp(key, "wakehours") == 0) {
+                if (strcasecmp(val, "off") == 0 || strcasecmp(val, "none") == 0 || strcmp(val, "0") == 0) {
+                    cfg.wake_start_min = 0;
+                    cfg.wake_end_min   = 0;
+                } else {
+                    char tmp[64];
+                    strncpy(tmp, val, sizeof(tmp) - 1);
+                    tmp[sizeof(tmp) - 1] = 0;
+                    char *dash = strchr(tmp, '-');
+                    if (dash == NULL) {
+                        telegram_send_text(chat_id, "ERR: wakehours expects HH:MM-HH:MM or off");
+                        return;
+                    }
+                    *dash = 0;
+                    int ws = automation_parse_hhmm(tmp);
+                    int we = automation_parse_hhmm(dash + 1);
+                    if (ws < 0 || we < 0) {
+                        telegram_send_text(chat_id, "ERR: invalid HH:MM in wakehours range");
+                        return;
+                    }
+                    cfg.wake_start_min = (uint16_t)ws;
+                    cfg.wake_end_min   = (uint16_t)we;
+                }
             } else {
-                char err[128];
+                char err[144];
                 snprintf(err, sizeof(err),
-                    "ERR: unknown key '%s'. Use: enabled, suspend, off, quiet, defaults",
+                    "ERR: unknown key '%s'. Use: enabled, suspend, off, quiet, wakehours, defaults",
                     key);
                 telegram_send_text(chat_id, err);
                 return;

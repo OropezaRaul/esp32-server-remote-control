@@ -23,14 +23,16 @@
 
 typedef struct {
     bool     enabled;
-    uint16_t suspend_after_min;   // 0 deshabilita auto-suspend
+    uint16_t suspend_after_min;   // 0 deshabilita auto-suspend en ESP32 (server lo controla)
     uint16_t off_after_min;       // 0 deshabilita auto-off (solo suspende)
     uint16_t quiet_start_min;     // 0..1439 (ej. 8:00  = 480)
     uint16_t quiet_end_min;       // 0..1439 (ej. 20:00 = 1200)
+    uint16_t wake_start_min;      // 0..1439 (wake_start == wake_end -> deshabilitado / 24x7)
+    uint16_t wake_end_min;        // 0..1439
 } automation_config_t;
 
 // Tamaño máximo del string que retorna automation_status_str().
-#define AUTOMATION_STATUS_BUF_SIZE 512
+#define AUTOMATION_STATUS_BUF_SIZE 640
 
 // Inicializa el módulo: carga config desde NVS (o defaults si no existe),
 // arranca la tarea de supervisión. Llamar después de state_init() y
@@ -64,3 +66,7 @@ void automation_status_str(char *out, size_t out_size);
 
 // Devuelve true si la automatización está habilitada (atajo).
 bool automation_is_enabled(void);
+
+// Devuelve true si el auto-WOL desde el Funnel público está permitido según
+// wake_start_min / wake_end_min (si ambos son iguales, siempre devuelve true).
+bool automation_is_public_wake_allowed(uint16_t *out_start_min, uint16_t *out_end_min);

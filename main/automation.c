@@ -16,6 +16,7 @@
 #include "server_client.h"
 #include "power_off.h"
 #include "telegram.h"
+#include "wake_gate_logic.h"
 #include "wol.h"
 #include "system_health.h"
 
@@ -33,6 +34,8 @@ static const char *TAG = "automation";
 #define NVS_KEY_OFF_MIN      "off_min"
 #define NVS_KEY_QUIET_START  "quiet_start"
 #define NVS_KEY_QUIET_END    "quiet_end"
+#define NVS_KEY_WAKE_START   "wake_start"
+#define NVS_KEY_WAKE_END     "wake_end"
 #define NVS_KEY_LAST_KICK_MS "last_kick_ms"
 
 // Cada cuanto se escribe el kick en NVS (ver automation_kick). El valor
@@ -54,6 +57,8 @@ static const automation_config_t DEFAULTS = {
     .off_after_min     = CONFIG_AUTO_OFF_AFTER_MIN,
     .quiet_start_min   = CONFIG_AUTO_QUIET_START_MIN,
     .quiet_end_min     = CONFIG_AUTO_QUIET_END_MIN,
+    .wake_start_min    = CONFIG_AUTO_WAKE_START_MIN,
+    .wake_end_min      = CONFIG_AUTO_WAKE_END_MIN,
 };
 
 static automation_config_t g_cfg;
@@ -156,6 +161,12 @@ static esp_err_t load_from_nvs(void) {
     if (nvs_get_u16(h, NVS_KEY_QUIET_END, &u16) == ESP_OK) {
         g_cfg.quiet_end_min = u16;
     }
+    if (nvs_get_u16(h, NVS_KEY_WAKE_START, &u16) == ESP_OK) {
+        g_cfg.wake_start_min = u16;
+    }
+    if (nvs_get_u16(h, NVS_KEY_WAKE_END, &u16) == ESP_OK) {
+        g_cfg.wake_end_min = u16;
+    }
     if (nvs_get_u32(h, NVS_KEY_LAST_KICK_MS, &u32) == ESP_OK) {
         g_last_interaction_ms = u32;
     }
@@ -192,6 +203,8 @@ static esp_err_t save_to_nvs(void) {
     ret |= nvs_set_u16(h, NVS_KEY_OFF_MIN,     g_cfg.off_after_min);
     ret |= nvs_set_u16(h, NVS_KEY_QUIET_START, g_cfg.quiet_start_min);
     ret |= nvs_set_u16(h, NVS_KEY_QUIET_END,   g_cfg.quiet_end_min);
+    ret |= nvs_set_u16(h, NVS_KEY_WAKE_START,  g_cfg.wake_start_min);
+    ret |= nvs_set_u16(h, NVS_KEY_WAKE_END,    g_cfg.wake_end_min);
     ret |= nvs_set_u32(h, NVS_KEY_LAST_KICK_MS, g_last_interaction_ms);
     if (ret == ESP_OK) {
         ret = nvs_commit(h);
@@ -326,6 +339,15 @@ bool automation_is_enabled(void) {
     return g_cfg.enabled;
 }
 
+bool automation_is_public_wake_allowed(uint16_t *out_start_min, uint16_t *out_end_min) {
+    if (out_start_min) *out_start_min = g_cfg.wake_start_min;
+    if (out_end_min)   *out_end_min   = g_cfg.wake_end_min;
+    int now_min = -1;
+    bool have_time = get_local_min(&now_min);
+    return wake_gate_hours_allowed(g_cfg.wake_start_min, g_cfg.wake_end_min,
+                                   have_time, now_min);
+}
+
 int automation_parse_hhmm(const char *s) {
     if (s == NULL) return -1;
     while (*s && isspace((unsigned char)*s)) s++;
@@ -357,9 +379,16 @@ static void format_min(uint16_t min_of_day, char *out, size_t out_size) {
 
 void automation_status_str(char *out, size_t out_size) {
     if (out == NULL || out_size == 0) return;
-    char qs[8], qe[8];
+    char qs[8], qe[8], ws[8], we[8], wh[40];
     format_min(g_cfg.quiet_start_min, qs, sizeof(qs));
     format_min(g_cfg.quiet_end_min,   qe, sizeof(qe));
+    if (g_cfg.wake_start_min == g_cfg.wake_end_min) {
+        snprintf(wh, sizeof(wh), "disabled (24/7)");
+    } else {
+        format_min(g_cfg.wake_start_min, ws, sizeof(ws));
+        format_min(g_cfg.wake_end_min,   we, sizeof(we));
+        snprintf(wh, sizeof(wh), "%s - %s (Peru UTC-5)", ws, we);
+    }
 
     uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
     uint32_t idle_ms = (g_last_interaction_ms > 0 && now_ms >= g_last_interaction_ms)
@@ -368,17 +397,26 @@ void automation_status_str(char *out, size_t out_size) {
 
     server_state_t st = state_get();
 
+    char sus_str[40];
+    if (g_cfg.suspend_after_min == 0) {
+        snprintf(sus_str, sizeof(sus_str), "disabled (server-controlled)");
+    } else {
+        snprintf(sus_str, sizeof(sus_str), "%u min inactivity", (unsigned)g_cfg.suspend_after_min);
+    }
+
     int p = snprintf(out, out_size,
         "Automation: %s\n"
-        "  suspend after: %u min inactivity\n"
+        "  suspend after: %s\n"
         "  off after:     %u min post-suspend\n"
         "  quiet hours:   %s - %s (Peru UTC-5)\n"
+        "  wake hours:    %s\n"
         "  state: %s\n"
         "  last interaction: %u min ago",
         g_cfg.enabled ? "ENABLED" : "DISABLED",
-        (unsigned)g_cfg.suspend_after_min,
+        sus_str,
         (unsigned)g_cfg.off_after_min,
         qs, qe,
+        wh,
         server_state_str(st),
         (unsigned)idle_min);
 
@@ -523,9 +561,13 @@ static void automation_task(void *arg) {
             if (!in_off_cycle && !like_suspend) continue;  // OFF real
 
             // Estado SUSPEND observado sin ciclo propio (p.ej. /suspend manual
-            // por Telegram): adoptarlo como ciclo de auto-off.
+            // por Telegram o auto-suspend iniciado por server): adoptarlo como ciclo de auto-off.
+            // Reiniciamos g_last_interaction_ms y idle_min para que off_after_min cuente
+            // desde el momento en que entro a S3, no desde la ultima interaccion en S0.
             if (!in_off_cycle && like_suspend && g_cfg.off_after_min > 0) {
                 ESP_LOGI(TAG, "adopting observed SUSPEND as off-cycle");
+                g_last_interaction_ms = now_ms;
+                idle_min = 0;
                 g_off_cycle_active = true;
                 g_off_deadline_unix = (uint32_t)time(NULL)
                                     + (uint32_t)g_cfg.off_after_min * 60U;
