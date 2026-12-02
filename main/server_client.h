@@ -7,6 +7,7 @@
 
 esp_err_t server_send_off(void);
 esp_err_t server_send_suspend(void);
+esp_err_t server_send_auto_suspend(bool enabled, uint16_t idle_suspend_min);
 bool server_tcp_port_alive(uint16_t port, int timeout_ms);
 bool server_tcp_alive(int timeout_ms);
 // El daemon nativo (:9999) responde? Es el canal que puede ejecutar el

@@ -868,6 +868,7 @@ static esp_err_t handle_autoset(httpd_req_t *req) {
         cJSON_AddNumberToObject(root, "quiet_end_min", cfg.quiet_end_min);
         cJSON_AddNumberToObject(root, "wake_start_min", cfg.wake_start_min);
         cJSON_AddNumberToObject(root, "wake_end_min", cfg.wake_end_min);
+        cJSON_AddBoolToObject(root, "server_sync_pending", automation_server_sync_pending());
         cJSON_AddStringToObject(root, "state", server_state_str(state_get()));
         cJSON_AddNumberToObject(root, "kick_ok", 1);
         char *body = cJSON_PrintUnformatted(root);
@@ -931,7 +932,10 @@ static esp_err_t handle_autoset(httpd_req_t *req) {
     cJSON_Delete(root);
     esp_err_t err = automation_set_config(&cfg);
     if (err != ESP_OK) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "set"); return ESP_FAIL; }
-    send_text(req, "200 OK", "autoset saved\n");
+    send_text(req, "200 OK",
+              automation_server_sync_pending()
+              ? "autoset saved (server sync pending)\n"
+              : "autoset saved & synced\n");
     ESP_LOGI(TAG, "autoset POST: en=%d sus=%u off=%u q=[%u..%u)",
              (int)cfg.enabled, (unsigned)cfg.suspend_after_min,
              (unsigned)cfg.off_after_min, (unsigned)cfg.quiet_start_min,

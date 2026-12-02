@@ -556,13 +556,13 @@ static void handle_command(int64_t chat_id, const char *cmd, size_t cmd_len, con
             telegram_send_text(chat_id,
                 "Usage:\n"
                 "/autoset enabled 0|1\n"
-                "/autoset suspend <min> (0=server-controlled)\n"
+                "/autoset suspend <min> (S3 en servidor; 0=desactiva)\n"
                 "/autoset off <min>\n"
                 "/autoset quiet HH:MM-HH:MM\n"
                 "/autoset wakehours HH:MM-HH:MM | off\n"
                 "/autoset defaults\n"
                 "Multiple pairs in one command:\n"
-                "/autoset suspend 0 off 15 wakehours 07:00-22:30");
+                "/autoset suspend 20 off 10 wakehours 07:00-22:30");
             return;
         }
 
@@ -578,7 +578,10 @@ static void handle_command(int64_t chat_id, const char *cmd, size_t cmd_len, con
                 telegram_send_text(chat_id, "ERR: failed to save defaults");
                 return;
             }
-            telegram_send_text(chat_id, "OK: automation reset to defaults.");
+            telegram_send_text(chat_id,
+                automation_server_sync_pending()
+                ? "OK: automation reset to defaults (server offline; se sincronizara al encender)."
+                : "OK: automation reset to defaults & synced with server.");
             return;
         }
 
@@ -698,9 +701,12 @@ static void handle_command(int64_t chat_id, const char *cmd, size_t cmd_len, con
         }
         char confirm[AUTOMATION_STATUS_BUF_SIZE];
         automation_status_str(confirm, sizeof(confirm));
-        char ack[AUTOMATION_STATUS_BUF_SIZE + 32];
-        snprintf(ack, sizeof(ack), "OK: saved (%d pair%s).\n%s",
-                 pairs, pairs == 1 ? "" : "s", confirm);
+        char ack[AUTOMATION_STATUS_BUF_SIZE + 96];
+        const char *sync_msg = automation_server_sync_pending()
+            ? "server offline, sync pendiente al encender"
+            : "sincronizado con server";
+        snprintf(ack, sizeof(ack), "OK: saved (%d pair%s, %s).\n%s",
+                 pairs, pairs == 1 ? "" : "s", sync_msg, confirm);
         telegram_send_text(chat_id, ack);
     } else if (cmd_len == 7 && strncmp(cmd, "portmap", 7) == 0) {
         // /portmap list | add <local> <upstream> [host] [proto] [label]

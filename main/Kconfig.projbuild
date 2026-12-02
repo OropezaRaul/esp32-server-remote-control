@@ -386,16 +386,23 @@ menu "ESP32 Remote Control"
     # banner mostraba una versión vieja (gotcha STATUS.md sesiones 13/14/16).
 
     menu "Inactivity Automation"
+        config AUTO_SERVER_SIDE_SUSPEND
+            bool "Delegate ON->SUSPEND to server (synced via /autoset)"
+            default y
+            help
+                Cuando esta activo, server controla su propia suspension a S3
+                segun la actividad real de sus servicios, y el ESP32 sincroniza
+                `enabled` y `suspend_after_min` mediante POST /auto-suspend.
+                El ESP32 sigue adoptando S3 para ejecutar el apagado a S5.
+
         config AUTO_SUSPEND_AFTER_MIN
-            int "Minutes of inactivity before sending /suspend to server (0=disabled on ESP32)"
-            default 0
+            int "Minutes of inactivity before suspending server (0=disabled)"
+            default 20
             range 0 1440
             help
-                Si el servidor está ON y no hay interacción durante este
-                tiempo, el ESP32 le envía POST /suspend (S3 RAM). Setear en
-                0 deshabilita auto-suspend en el ESP32 (recomendado cuando
-                server controla su propia suspensión por actividad real; el
-                ESP32 sigue detectando S3 y ejecutando auto-off a S5).
+                Minutos de inactividad real antes de suspender server a S3
+                (sincronizado con server cuando AUTO_SERVER_SIDE_SUSPEND=y).
+                Setear en 0 deshabilita la auto-suspensión.
 
         config AUTO_OFF_AFTER_MIN
             int "Minutes after /suspend (or after last interaction) before /off"

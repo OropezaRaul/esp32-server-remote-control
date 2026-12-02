@@ -44,6 +44,7 @@ static const char *TAG = "automation";
 #define KICK_PERSIST_EVERY_MS 30000UL
 #define NVS_KEY_OFF_CYCLE    "off_cycle"
 #define NVS_KEY_OFF_DEADLINE "off_deadline"
+#define NVS_KEY_SYNC_PENDING "sync_pending"
 
 #define CHECK_INTERVAL_S     30
 #define KICK_TASK_STACK      8192
@@ -78,8 +79,9 @@ static volatile uint32_t   g_off_failure_count   = 0;
 // SUSPEND -> OFF a los 5 min sin respuesta (LAST_ON_HEURISTIC_MS) y eso
 // NO debe matar el WOL+/off pendiente. Persistido en NVS para sobrevivir
 // al auto-reboot del ESP32 (60 min) a mitad del ciclo.
-static volatile bool     g_off_cycle_active   = false;
-static volatile uint32_t g_off_deadline_unix  = 0;  // 0 = sin deadline
+static volatile bool     g_off_cycle_active    = false;
+static volatile uint32_t g_off_deadline_unix   = 0;  // 0 = sin deadline
+static volatile bool     g_server_sync_pending = false;
 
 #define OFF_BACKOFF_BASE_S    300  // 5 min tras 1er fallo
 #define OFF_BACKOFF_MAX_S     1800 // 30 min tras varios fallos
@@ -125,6 +127,33 @@ static void cycle_clear(void) {
     nvs_set_u32(h, NVS_KEY_OFF_DEADLINE, 0);
     nvs_commit(h);
     nvs_close(h);
+}
+
+static void sync_pending_persist(bool pending) {
+    g_server_sync_pending = pending;
+    nvs_handle_t h;
+    if (nvs_open_write(&h) != ESP_OK) return;
+    nvs_set_u8(h, NVS_KEY_SYNC_PENDING, pending ? 1 : 0);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static bool sync_server_now(void) {
+    esp_err_t err = server_send_auto_suspend(g_cfg.enabled, g_cfg.suspend_after_min);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "synced auto-suspend to server: enabled=%d idle_min=%u",
+                 (int)g_cfg.enabled, (unsigned)g_cfg.suspend_after_min);
+        if (g_server_sync_pending) {
+            sync_pending_persist(false);
+        }
+        return true;
+    }
+    ESP_LOGW(TAG, "could not sync auto-suspend to server (%s); marked pending",
+             esp_err_to_name(err));
+    if (!g_server_sync_pending) {
+        sync_pending_persist(true);
+    }
+    return false;
 }
 
 static esp_err_t load_from_nvs(void) {
@@ -178,6 +207,10 @@ static esp_err_t load_from_nvs(void) {
         g_off_deadline_unix = deadline32;
         ESP_LOGW(TAG, "resuming off-cycle after boot: deadline_unix=%lu",
                  (unsigned long)g_off_deadline_unix);
+    }
+    uint8_t sync8 = 0;
+    if (nvs_get_u8(h, NVS_KEY_SYNC_PENDING, &sync8) == ESP_OK && sync8) {
+        g_server_sync_pending = true;
     }
 
     nvs_close(h);
@@ -322,21 +355,38 @@ void automation_get_config(automation_config_t *out) {
 }
 
 esp_err_t automation_set_config(const automation_config_t *cfg) {
+    automation_config_t prev = g_cfg;
     if (cfg == NULL) {
         g_cfg = DEFAULTS;
     } else {
         g_cfg = *cfg;
     }
-    return save_to_nvs();
+    esp_err_t err = save_to_nvs();
+    if (err != ESP_OK) return err;
+
+#if CONFIG_AUTO_SERVER_SIDE_SUSPEND
+    if (prev.enabled != g_cfg.enabled ||
+        prev.suspend_after_min != g_cfg.suspend_after_min ||
+        g_server_sync_pending) {
+        sync_pending_persist(true);
+        sync_server_now();
+    }
+#else
+    (void)prev;
+#endif
+    return ESP_OK;
 }
 
 esp_err_t automation_reset_defaults(void) {
-    g_cfg = DEFAULTS;
-    return save_to_nvs();
+    return automation_set_config(NULL);
 }
 
 bool automation_is_enabled(void) {
     return g_cfg.enabled;
+}
+
+bool automation_server_sync_pending(void) {
+    return g_server_sync_pending;
 }
 
 bool automation_is_public_wake_allowed(uint16_t *out_start_min, uint16_t *out_end_min) {
@@ -397,12 +447,22 @@ void automation_status_str(char *out, size_t out_size) {
 
     server_state_t st = state_get();
 
-    char sus_str[40];
+    char sus_str[64];
+#if CONFIG_AUTO_SERVER_SIDE_SUSPEND
+    const char *sync_note = g_server_sync_pending ? ", sync pendiente" : "";
     if (g_cfg.suspend_after_min == 0) {
-        snprintf(sus_str, sizeof(sus_str), "disabled (server-controlled)");
+        snprintf(sus_str, sizeof(sus_str), "disabled (server-controlled%s)", sync_note);
+    } else {
+        snprintf(sus_str, sizeof(sus_str), "%u min inactivity (server%s)",
+                 (unsigned)g_cfg.suspend_after_min, sync_note);
+    }
+#else
+    if (g_cfg.suspend_after_min == 0) {
+        snprintf(sus_str, sizeof(sus_str), "disabled");
     } else {
         snprintf(sus_str, sizeof(sus_str), "%u min inactivity", (unsigned)g_cfg.suspend_after_min);
     }
+#endif
 
     int p = snprintf(out, out_size,
         "Automation: %s\n"
@@ -420,12 +480,15 @@ void automation_status_str(char *out, size_t out_size) {
         server_state_str(st),
         (unsigned)idle_min);
 
+#if !CONFIG_AUTO_SERVER_SIDE_SUSPEND
     if (g_cfg.enabled && st == SERVER_STATE_ON && g_cfg.suspend_after_min > 0) {
         uint32_t left = (idle_min < g_cfg.suspend_after_min)
                       ? (g_cfg.suspend_after_min - idle_min) : 0;
         p += snprintf(out + p, out_size - p,
             "\n  next action: suspend in %u min", (unsigned)left);
-    } else if (g_cfg.enabled && st == SERVER_STATE_SUSPEND && g_cfg.off_after_min > 0) {
+    } else
+#endif
+    if (g_cfg.enabled && st == SERVER_STATE_SUSPEND && g_cfg.off_after_min > 0) {
         uint32_t left = (idle_min < g_cfg.off_after_min)
                       ? (g_cfg.off_after_min - idle_min) : 0;
         int now_min_local = -1;
@@ -470,9 +533,21 @@ static void automation_task(void *arg) {
         vTaskDelay(pdMS_TO_TICKS(CHECK_INTERVAL_S * 1000));
         system_health_heartbeat(HEALTH_CHANNEL_AUTOMATION);
 
-        if (!g_cfg.enabled) continue;
-
         server_state_t st = state_get();
+
+#if CONFIG_AUTO_SERVER_SIDE_SUSPEND
+        if (g_server_sync_pending && st == SERVER_STATE_ON) {
+            if (sync_server_now()) {
+                char msg[160];
+                snprintf(msg, sizeof(msg),
+                         "Automation: sincronizado con server (enabled=%d, suspend=%u min).",
+                         (int)g_cfg.enabled, (unsigned)g_cfg.suspend_after_min);
+                notify_authorized(msg);
+            }
+        }
+#endif
+
+        if (!g_cfg.enabled) continue;
 
         // Si el poll degradó SUSPEND -> OFF (5 min sin respuesta del S3) pero
         // nuestro ciclo de auto-off sigue activo, NO abandonar: seguimos en el
@@ -503,6 +578,10 @@ static void automation_task(void *arg) {
                 ESP_LOGI(TAG, "off-cycle cancelled: server is ON");
                 cycle_clear();
             }
+#if CONFIG_AUTO_SERVER_SIDE_SUSPEND
+            // server controla ON -> SUSPEND segun actividad real del servidor.
+            continue;
+#else
             if (g_cfg.suspend_after_min == 0) continue;
             if (idle_min < g_cfg.suspend_after_min) continue;
 
@@ -548,6 +627,7 @@ static void automation_task(void *arg) {
                 ESP_LOGW(TAG, "ACTION: /suspend failed (%s), will retry next cycle",
                          esp_err_to_name(sres));
             }
+#endif
         } else {
             // SERVER_STATE_SUSPEND (o OFF con ciclo activo tras degradacion)
             //

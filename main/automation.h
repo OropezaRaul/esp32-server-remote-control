@@ -67,6 +67,10 @@ void automation_status_str(char *out, size_t out_size);
 // Devuelve true si la automatización está habilitada (atajo).
 bool automation_is_enabled(void);
 
+// Devuelve true si hay cambios de enabled/suspend_after_min pendientes de
+// sincronizar con server (p.ej. porque estaba apagado/suspendido al correr /autoset).
+bool automation_server_sync_pending(void);
+
 // Devuelve true si el auto-WOL desde el Funnel público está permitido según
 // wake_start_min / wake_end_min (si ambos son iguales, siempre devuelve true).
 bool automation_is_public_wake_allowed(uint16_t *out_start_min, uint16_t *out_end_min);

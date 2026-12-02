@@ -25,7 +25,7 @@ static const char *TAG = "server";
 // /suspend) y del scheduler/automation: el bot quedaba mudo minutos y
 // encolaba todo. Con BSD sockets + select() el connect es determinista:
 // 2s de timeout duro siempre.
-static esp_err_t server_post(const char *verb) {
+static esp_err_t server_post_json(const char *verb, const char *json_body) {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         ESP_LOGE(TAG, "[%s] socket() failed errno=%d", verb, errno);
@@ -79,15 +79,31 @@ static esp_err_t server_post(const char *verb) {
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    char req[256];
-    int req_len = snprintf(req, sizeof(req),
-        "POST /%s HTTP/1.1\r\n"
-        "Host: %s\r\n"
-        "X-ESP32-Secret: %s\r\n"
-        "Content-Length: 0\r\n"
-        "Connection: close\r\n"
-        "\r\n",
-        verb, CONFIG_SERVER_IP, CONFIG_SERVER_SHUTDOWN_SECRET);
+    size_t body_len = (json_body != NULL) ? strlen(json_body) : 0;
+    char req[512];
+    int req_len;
+    if (body_len > 0) {
+        req_len = snprintf(req, sizeof(req),
+            "POST /%s HTTP/1.1\r\n"
+            "Host: %s\r\n"
+            "X-ESP32-Secret: %s\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %u\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "%s",
+            verb, CONFIG_SERVER_IP, CONFIG_SERVER_SHUTDOWN_SECRET,
+            (unsigned)body_len, json_body);
+    } else {
+        req_len = snprintf(req, sizeof(req),
+            "POST /%s HTTP/1.1\r\n"
+            "Host: %s\r\n"
+            "X-ESP32-Secret: %s\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n"
+            "\r\n",
+            verb, CONFIG_SERVER_IP, CONFIG_SERVER_SHUTDOWN_SECRET);
+    }
     if (req_len <= 0 || req_len >= (int)sizeof(req)) {
         close(sock);
         return ESP_FAIL;
@@ -140,11 +156,20 @@ static esp_err_t server_post(const char *verb) {
 }
 
 esp_err_t server_send_off(void) {
-    return server_post("off");
+    return server_post_json("off", NULL);
 }
 
 esp_err_t server_send_suspend(void) {
-    return server_post("suspend");
+    return server_post_json("suspend", NULL);
+}
+
+esp_err_t server_send_auto_suspend(bool enabled, uint16_t idle_suspend_min) {
+    char body[96];
+    snprintf(body, sizeof(body),
+             "{\"enabled\":%s,\"idle_suspend_min\":%u}",
+             enabled ? "true" : "false",
+             (unsigned)idle_suspend_min);
+    return server_post_json("auto-suspend", body);
 }
 
 bool server_tcp_port_alive(uint16_t port, int timeout_ms) {
