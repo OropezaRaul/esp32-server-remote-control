@@ -22,6 +22,10 @@ static wake_logic_t s_wake;
 static TaskHandle_t s_task = NULL;
 // Ultimo aviso de fallo enviado por Telegram (para el rate limit).
 static volatile uint32_t s_last_alert_ms = 0;
+// Aviso pendiente para wakes iniciados desde el Funnel publico (se envia
+// desde wake_task para no bloquear httpd :443 con el handshake TLS de Telegram).
+static volatile bool     s_pending_funnel_notice = false;
+static char              s_funnel_notice_reason[WAKE_LOGIC_REASON_LEN] = {0};
 // Snapshot legible para /status y /diag (lo escribe la task, lo leen los
 // handlers: datos Small, caben en un critical section).
 static char s_status_text[96] = "wake: inactivo";
@@ -122,6 +126,14 @@ static void wake_task(void *arg) {
                                 s_wake.reason[0] ? s_wake.reason : "wake",
                                 (unsigned)s_wake.attempts,
                                 (unsigned)((now - s_wake.armed_ms) / 1000));
+                if (s_pending_funnel_notice) {
+                    s_pending_funnel_notice = false;
+                    char tg_msg[128];
+                    snprintf(tg_msg, sizeof(tg_msg),
+                             "Funnel público: despertando server (%s).",
+                             s_funnel_notice_reason[0] ? s_funnel_notice_reason : "funnel");
+                    telegram_broadcast(tg_msg);
+                }
             } else {
                 ESP_LOGW(TAG, "wake: rafaga no pudo enviar (%s); se reintenta",
                          esp_err_to_name(err));
@@ -144,7 +156,7 @@ esp_err_t wake_init(void) {
                  esp_err_to_name(arp));
     }
 
-    BaseType_t ok = xTaskCreate(wake_task, "wake", 4096, NULL, 5, &s_task);
+    BaseType_t ok = xTaskCreate(wake_task, "wake", 8192, NULL, 5, &s_task);
     if (ok != pdPASS) {
         s_task = NULL;
         ESP_LOGE(TAG, "wake task create failed");
@@ -163,6 +175,11 @@ esp_err_t wake_request(const char *reason) {
         ESP_LOGI(TAG, "wake solicitado (%s): rafaga inmediata + reintentos cada %us",
                  s_wake.reason[0] ? s_wake.reason : "wake",
                  (unsigned)(WAKE_RETRY_MS / 1000));
+        if (reason != NULL && strncmp(reason, "funnel:", 7) == 0) {
+            strncpy(s_funnel_notice_reason, reason, sizeof(s_funnel_notice_reason) - 1);
+            s_funnel_notice_reason[sizeof(s_funnel_notice_reason) - 1] = 0;
+            s_pending_funnel_notice = true;
+        }
     } else {
         ESP_LOGD(TAG, "wake ya en curso (%s, %u rafagas)",
                  s_wake.reason[0] ? s_wake.reason : "wake",

@@ -1,5 +1,6 @@
 #include "wake_gate_logic.h"
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -79,6 +80,39 @@ bool wake_gate_consume_token(wake_gate_tokens_t *t, uint32_t now_ms,
         if (slot->token == target) {
             slot->valid = false;
             slot->token = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool contains_ci(const char *haystack, const char *needle) {
+    if (haystack == NULL || needle == NULL || *needle == 0) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+bool wake_gate_is_bot_ua(const char *user_agent) {
+    if (user_agent == NULL || *user_agent == 0) return true;
+    static const char *const k_bot_tokens[] = {
+        "claudebot", "gptbot", "googlebot", "bingbot", "bytespider",
+        "ahrefs", "semrush", "petalbot", "yandex", "applebot",
+        "duckduckbot", "telegrambot", "slackbot", "discordbot",
+        "facebookexternalhit", "whatsapp", "slurp",
+        "crawler", "spider", "bot/", "bot;", "bot)",
+        "curl/", "wget/", "python-", "httpx", "go-http-client",
+        "libwww", "headless"
+    };
+    for (size_t i = 0; i < sizeof(k_bot_tokens) / sizeof(k_bot_tokens[0]); i++) {
+        if (contains_ci(user_agent, k_bot_tokens[i])) {
             return true;
         }
     }

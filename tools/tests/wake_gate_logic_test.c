@@ -61,6 +61,16 @@ int main(void) {
     }
     assert(wake_gate_consume_token(&toks, 21000, first_hex, 300000) == false);
 
-    printf("=== wake_gate_logic: 21 checks OK ===\n");
+    
+    assert(wake_gate_is_bot_ua(NULL) == true);
+    assert(wake_gate_is_bot_ua("") == true);
+    assert(wake_gate_is_bot_ua("Mozilla/5.0 (compatible; ClaudeBot/1.0)") == true);
+    assert(wake_gate_is_bot_ua("curl/8.5.0") == true);
+    assert(wake_gate_is_bot_ua("python-requests/2.31.0") == true);
+    assert(wake_gate_is_bot_ua("WhatsApp/2.23.20 A") == true);
+    assert(wake_gate_is_bot_ua("Mozilla/5.0 (Linux; Android 13; CUBOT X70) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36") == false);
+    assert(wake_gate_is_bot_ua("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36") == false);
+
+    printf("=== wake_gate_logic: 29 checks OK ===\n");
     return 0;
 }

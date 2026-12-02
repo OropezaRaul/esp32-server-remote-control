@@ -402,16 +402,20 @@ static bool server_ready_cached(void) {
     return server_target_ready() && state_last_poll_tcp_alive();
 }
 
-static esp_err_t send_wake_splash(httpd_req_t *req, const char *target_url, const char *title) {
+static esp_err_t send_wake_splash(httpd_req_t *req, const char *target_url,
+                                    const char *title, const char *wake_reason,
+                                    const char *token) {
     // Hay alguien esperando: el sondeo de readiness pasa a 1 s mientras dure la
     // ventana (READY_LOGIC_ARM_MS), y se renueva en cada recarga del splash.
     ready_arm();
-    char *buf = malloc(2500);
+    char *buf = malloc(3200);
     if (!buf) {
         httpd_resp_send_500(req);
         return ESP_ERR_NO_MEM;
     }
-    int len = snprintf(buf, 2500,
+    const char *safe_tok = (token != NULL) ? token : "";
+    const char *safe_rs  = (wake_reason != NULL) ? wake_reason : "funnel";
+    int len = snprintf(buf, 3200,
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<meta name='robots' content='noindex,nofollow'>"
@@ -437,11 +441,16 @@ static esp_err_t send_wake_splash(httpd_req_t *req, const char *target_url, cons
         "<div class='st' id='st'>Iniciando servidor...</div>"
         "<a class='b' href='%s'>Entrar directo</a></div>"
         "<script>"
-        "const t='%s';"
-        // El splash pregunta a /ready, que es barato (solo RAM, cero sondas de
-        // red) y devuelve el latch de readiness que mantiene la task de
-        // ready_probe. Antes preguntaba a /diag y cada vuelta gastaba hasta
-        // 500 ms en dos connect() con timeout DENTRO del worker de httpd.
+        "const t='%s',tok='%s',rs='%s';"
+        "var wkTries=0;"
+        "function w(){"
+        "if(!tok)return;"
+        "fetch('/wake',{method:'POST',headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({token:tok,path:rs})}).then(r=>{"
+        "if(r.status===200||r.status===202||r.status===403)return;"
+        "if(wkTries++<3)setTimeout(w,1200);"
+        "}).catch(()=>{if(wkTries++<3)setTimeout(w,1200);});"
+        "}"
         "function c(){fetch('/ready',{cache:'no-store'}).then(r=>r.json()).then(d=>{"
         "if(d.ready){"
         "document.getElementById('st').innerText='¡Servidor listo! Conectando...';"
@@ -452,82 +461,11 @@ static esp_err_t send_wake_splash(httpd_req_t *req, const char *target_url, cons
         "document.getElementById('st').innerText=e;"
         "setTimeout(c,1500)}"
         "}).catch(()=>setTimeout(c,1500))}"
-        "setTimeout(c,100);"
+        "if(tok){setTimeout(w,20);setTimeout(c,500);}else{setTimeout(c,100);}"
         "</script></body></html>",
-        title, title, target_url, target_url);
+        title, title, target_url, target_url, safe_tok, safe_rs);
 
-    if (len <= 0 || len >= 2500) {
-        free(buf);
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
-    }
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_set_hdr(req, "Connection", "close");
-    httpd_resp_send(req, buf, len);
-    free(buf);
-    return ESP_OK;
-}
-
-static esp_err_t send_wake_confirm_page(httpd_req_t *req, const char *target_url,
-                                          const char *title, const char *wake_reason,
-                                          const char *token) {
-    char *buf = malloc(3600);
-    if (!buf) {
-        httpd_resp_send_500(req);
-        return ESP_ERR_NO_MEM;
-    }
-    int len = snprintf(buf, 3600,
-        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<meta name='robots' content='noindex,nofollow'>"
-        "<title>%s</title>"
-        "<style>"
-        "body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;"
-        "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box}"
-        ".c{background:#1e293b;border:1px solid #334155;border-radius:20px;padding:32px;max-width:440px;width:100%%;"
-        "text-align:center;box-shadow:0 20px 25px -5px rgba(0,0,0,0.5)}"
-        "h2{margin:10px 0 8px;font-size:20px;color:#38bdf8}"
-        "p{color:#94a3b8;font-size:14px;margin:8px 0 18px;line-height:1.5}"
-        ".l{display:none;width:36px;height:36px;border:3px solid #334155;border-top-color:#38bdf8;border-radius:50%%;"
-        "animation:s 1s linear infinite;margin:0 auto 16px}"
-        "@keyframes s{to{transform:rotate(360deg)}}"
-        ".st{background:#0f172a;padding:10px;border-radius:10px;font-family:monospace;font-size:12px;color:#a7f3d0;margin-bottom:18px}"
-        ".btn{display:inline-block;padding:12px 24px;background:#059669;color:#fff;border:0;border-radius:10px;"
-        "font-weight:700;font-size:15px;cursor:pointer;width:100%%}"
-        ".btn:hover{background:#047857}.btn:disabled{opacity:.6;cursor:wait}"
-        ".b{display:inline-block;margin-top:12px;color:#93c5fd;text-decoration:none;font-size:13px}"
-        "</style></head><body>"
-        "<div class='c'><div style='font-size:40px'>🌙</div><div class='l' id='sp'></div>"
-        "<h2>%s</h2>"
-        "<p id='desc'>El servidor está apagado o en reposo. Confirma para enviar la señal de encendido (WOL).</p>"
-        "<div class='st' id='st'>Esperando confirmación...</div>"
-        "<button class='btn' id='btn' onclick='w()'>⚡ Encender servidor</button>"
-        "<div><a class='b' href='%s'>Entrar directo</a></div></div>"
-        "<script>"
-        "const t='%s',tok='%s',rs='%s';"
-        "function c(){fetch('/ready',{cache:'no-store'}).then(r=>r.json()).then(d=>{"
-        "if(d.ready){document.getElementById('st').innerText='¡Servidor listo! Conectando...';window.location.href=t;}"
-        "else{var e=(d.state==='ON')?'Levantando el sistema del negocio...':"
-        "(d.wake_pending?('Despertando servidor... (WOL intento '+d.wake_attempts+')'):'Iniciando servidor...');"
-        "document.getElementById('st').innerText=e;setTimeout(c,1500)}}"
-        "}).catch(()=>setTimeout(c,1500))}"
-        "function w(){"
-        "var b=document.getElementById('btn');b.disabled=true;"
-        "document.getElementById('st').innerText='Enviando solicitud de encendido...';"
-        "fetch('/wake',{method:'POST',headers:{'Content-Type':'application/json'},"
-        "body:JSON.stringify({token:tok,path:rs})}).then(r=>r.json().then(d=>({s:r.status,d:d}))).then(x=>{"
-        "if(x.s===200||x.s===202){"
-        "document.getElementById('sp').style.display='block';"
-        "document.getElementById('desc').innerText='Se envió la señal de encendido (WOL). Conectando en cuanto esté listo...';"
-        "b.style.display='none';c();"
-        "}else{"
-        "document.getElementById('st').innerText='Bloqueado: '+(x.d.message||x.d.error||'recarga la página');"
-        "b.disabled=false;}"
-        "}).catch(()=>{document.getElementById('st').innerText='Error de red, intenta nuevamente.';b.disabled=false;})}"
-        "</script></body></html>",
-        title, title, target_url, target_url, token, wake_reason);
-
-    if (len <= 0 || len >= 3600) {
+    if (len <= 0 || len >= 3200) {
         free(buf);
         httpd_resp_send_500(req);
         return ESP_FAIL;
@@ -600,14 +538,23 @@ static esp_err_t handle_funnel_or_lan_wake(httpd_req_t *req, const char *locatio
         ESP_LOGI(TAG, "%s (LAN/Tailnet): server down (st=%s), wake_request",
                  wake_reason, server_state_str(st));
         wake_request(wake_reason);
-        return send_wake_splash(req, location, splash_title);
+        return send_wake_splash(req, location, splash_title, wake_reason, NULL);
     }
 
-    // Funnel público (:443): nunca encender en un GET directo.
+    // Funnel público (:443): nunca encender en un GET de bot/crawler/preview.
+    char ua[160] = {0};
+    httpd_req_get_hdr_value_str(req, "User-Agent", ua, sizeof(ua));
+    if (req->method == HTTP_HEAD || wake_gate_is_bot_ua(ua)) {
+        ESP_LOGW(TAG, "%s (Funnel): bot/HEAD bloqueado sin WOL (ua=%.60s)",
+                 wake_reason, ua[0] ? ua : "<empty>");
+        send_text(req, "403 Forbidden", "bot/crawler ignored\n");
+        return ESP_OK;
+    }
+
     wake_status_t ws_stat;
     wake_get_status(&ws_stat);
     if (ws_stat.pending) {
-        return send_wake_splash(req, location, splash_title);
+        return send_wake_splash(req, location, splash_title, wake_reason, NULL);
     }
 
     uint16_t wstart = 0, wend = 0;
@@ -621,11 +568,21 @@ static esp_err_t handle_funnel_or_lan_wake(httpd_req_t *req, const char *locatio
 
     char token[WAKE_GATE_TOKEN_HEX_LEN];
     issue_wake_token(token, sizeof(token));
-    ESP_LOGI(TAG, "%s (Funnel): sirviendo confirmación manual (sin WOL en GET)", wake_reason);
-    return send_wake_confirm_page(req, location, splash_title, wake_reason, token);
+    ESP_LOGI(TAG, "%s (Funnel): sirviendo splash con auto-wake JS", wake_reason);
+    return send_wake_splash(req, location, splash_title, wake_reason, token);
 }
 
 static esp_err_t handle_wake_post(httpd_req_t *req) {
+    char ua[160] = {0};
+    httpd_req_get_hdr_value_str(req, "User-Agent", ua, sizeof(ua));
+    if (wake_gate_is_bot_ua(ua)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_hdr(req, "Connection", "close");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"bot_blocked\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
     uint16_t wstart = 0, wend = 0;
     if (!automation_is_public_wake_allowed(&wstart, &wend)) {
         httpd_resp_set_status(req, "403 Forbidden");
@@ -696,10 +653,8 @@ static esp_err_t handle_wake_post(httpd_req_t *req) {
     state_mark_known_on();
     ready_arm();
 
-    char tg_msg[128];
-    snprintf(tg_msg, sizeof(tg_msg), "Funnel público: encendido confirmado desde '%s'.", reason);
-    telegram_broadcast(tg_msg);
-
+    // Responder inmediatamente (<5 ms) sin bloquear el httpd :443; el aviso por
+    // Telegram lo envia wake_task en segundo plano tras la primera rafaga WOL.
     httpd_resp_set_status(req, "202 Accepted");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Connection", "close");

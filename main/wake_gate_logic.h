@@ -12,7 +12,7 @@
 
 
 
-#define WAKE_GATE_MAX_TOKENS 8
+#define WAKE_GATE_MAX_TOKENS 32
 #define WAKE_GATE_TOKEN_HEX_LEN 17 
 
 typedef struct {
@@ -44,3 +44,7 @@ bool wake_gate_issue_token(wake_gate_tokens_t *t, uint32_t now_ms,
 
 bool wake_gate_consume_token(wake_gate_tokens_t *t, uint32_t now_ms,
                              const char *hex, uint32_t ttl_ms);
+
+
+
+bool wake_gate_is_bot_ua(const char *user_agent);
